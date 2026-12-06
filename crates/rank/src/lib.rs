@@ -80,13 +80,24 @@ impl Size {
 /// the ranking grid is deeper than maxzoom, so 30.6M small features fill 41.9M
 /// buckets of about three ids each, and a `Vec` per bucket in a tree cost
 /// three times what the ids did.
+/// 64 MiB of pairs: few enough chunks to sum quickly, and above the size
+/// mimalloc keeps for reuse, so a freed chunk goes back to the system.
+const CHUNK_PAIRS: usize = 4 << 20;
+
 #[derive(Clone, Default, Debug)]
 pub struct Layer {
     /// Every pair the cut recorded, the bucket as the scramble of its key. The
     /// scramble is a bijection, so sorting the pairs puts the buckets in
     /// visiting order without ties, and [`unscramble`] gives the key back.
     entries: Vec<(u64, u64)>,
-    /// Whether `entries` is sorted and free of repeats.
+    /// Pairs merged in from other layers and not yet moved into `entries`, in
+    /// chunks of `CHUNK_PAIRS`, each allocated full-size once. Kept apart until
+    /// settling, when the total is known and `entries` can be sized once:
+    /// growing it as merges arrived doubled it, holding up to twice the pairs,
+    /// and three times while each doubling copied (12.7 GB for a 4.2 GB table
+    /// on layer 51694).
+    merged: Vec<Vec<(u64, u64)>>,
+    /// Whether `entries` is sorted and free of repeats, and `merged` empty.
     settled: bool,
     sizes: PerFeature<Size>,
 }
@@ -107,8 +118,8 @@ impl Layer {
     pub fn footprint(&self) -> (usize, usize, usize, usize, usize) {
         (
             self.tiles(),
-            self.entries.len(),
-            self.entries.capacity(),
+            self.entries.len() + self.merged.iter().map(Vec::len).sum::<usize>(),
+            self.entries.capacity() + self.merged.iter().map(Vec::capacity).sum::<usize>(),
             self.sizes.len(),
             self.sizes.bytes(),
         )
@@ -125,6 +136,16 @@ impl Layer {
 
     fn settle(&mut self) {
         if !self.settled {
+            let total = self.entries.len() + self.merged.iter().map(Vec::len).sum::<usize>();
+            self.entries.reserve_exact(total - self.entries.len());
+            // Each chunk freed as soon as it's moved: big enough that the
+            // allocator hands it straight back, so the copy overlaps the
+            // table by one chunk, not the whole of it. `entries` is untouched
+            // memory until written.
+            for pairs in self.merged.drain(..) {
+                self.entries.extend_from_slice(&pairs);
+            }
+            self.merged = Vec::new();
             self.entries.sort_unstable();
             self.entries.dedup();
             self.settled = true;
@@ -132,12 +153,24 @@ impl Layer {
     }
 
     /// Absorb another layer's pairs, for building a layer across threads.
-    /// Order doesn't matter: settling sorts them.
+    /// Order doesn't matter: settling sorts them. Copied into `merged`'s
+    /// chunks rather than kept as they come: a batch's own `Vec` grew by
+    /// pushing, so can be half empty, and blocks that small are kept by the
+    /// allocator after they're freed.
     pub fn merge(&mut self, other: Layer) {
         self.sizes.extend(other.sizes);
-        if !other.entries.is_empty() {
-            self.entries.extend(other.entries);
-            self.settled = false;
+        for pairs in std::iter::once(other.entries).chain(other.merged) {
+            let mut rest = &pairs[..];
+            while !rest.is_empty() {
+                if self.merged.last().is_none_or(|chunk| chunk.len() == CHUNK_PAIRS) {
+                    self.merged.push(Vec::with_capacity(CHUNK_PAIRS));
+                }
+                let chunk = self.merged.last_mut().expect("a chunk was just pushed");
+                let take = rest.len().min(CHUNK_PAIRS - chunk.len());
+                chunk.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
+                self.settled = false;
+            }
         }
     }
 
@@ -152,6 +185,7 @@ impl Layer {
         } else {
             self.entries
                 .iter()
+                .chain(self.merged.iter().flatten())
                 .map(|(bucket, _)| *bucket)
                 .collect::<std::collections::HashSet<_>>()
                 .len()
