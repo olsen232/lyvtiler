@@ -162,7 +162,11 @@ impl Layer {
         for pairs in std::iter::once(other.entries).chain(other.merged) {
             let mut rest = &pairs[..];
             while !rest.is_empty() {
-                if self.merged.last().is_none_or(|chunk| chunk.len() == CHUNK_PAIRS) {
+                if self
+                    .merged
+                    .last()
+                    .is_none_or(|chunk| chunk.len() == CHUNK_PAIRS)
+                {
                     self.merged.push(Vec::with_capacity(CHUNK_PAIRS));
                 }
                 let chunk = self.merged.last_mut().expect("a chunk was just pushed");
