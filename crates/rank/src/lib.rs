@@ -76,31 +76,43 @@ impl Size {
 /// cut; sizes are the whole feature's, not a clipped piece's, so a large
 /// polygon doesn't rank low in a tile that caught only its corner.
 ///
-/// One flat list of `(bucket, feature)` pairs rather than a list per bucket:
-/// the ranking grid is deeper than maxzoom, so 30.6M small features fill 41.9M
+/// Flat lists of `(bucket, feature)` pairs rather than a list per bucket: the
+/// ranking grid is deeper than maxzoom, so 30.6M small features fill 41.9M
 /// buckets of about three ids each, and a `Vec` per bucket in a tree cost
 /// three times what the ids did.
-/// 64 MiB of pairs: few enough chunks to sum quickly, and above the size
-/// mimalloc keeps for reuse, so a freed chunk goes back to the system.
-const CHUNK_PAIRS: usize = 4 << 20;
-
 #[derive(Clone, Default, Debug)]
 pub struct Layer {
-    /// Every pair the cut recorded, the bucket as the scramble of its key. The
-    /// scramble is a bijection, so sorting the pairs puts the buckets in
-    /// visiting order without ties, and [`unscramble`] gives the key back.
+    /// Pairs from [`add`](Self::add), not yet sent to `parts`: a batch's own,
+    /// so small.
     entries: Vec<(u64, u64)>,
-    /// Pairs merged in from other layers and not yet moved into `entries`, in
-    /// chunks of `CHUNK_PAIRS`, each allocated full-size once. Kept apart until
-    /// settling, when the total is known and `entries` can be sized once:
-    /// growing it as merges arrived doubled it, holding up to twice the pairs,
-    /// and three times while each doubling copied (12.7 GB for a 4.2 GB table
-    /// on layer 51694).
-    merged: Vec<Vec<(u64, u64)>>,
-    /// Whether `entries` is sorted and free of repeats, and `merged` empty.
+    /// Every other pair, the bucket as the scramble of its key, split into
+    /// [`PARTS`] by the bucket's top bits. The scramble is a bijection, so
+    /// sorting the pairs puts the buckets in visiting order without ties, and
+    /// [`unscramble`] gives the key back; splitting by top bits keeps that
+    /// order across parts, and a bucket never spans two.
+    ///
+    /// Each part is chunks, allocated once each, until settled, then one
+    /// sorted `Vec`. Settling a part copies only that part, so the pairs are
+    /// never held twice: one `Vec` for them all doubled as it grew and copied
+    /// again to settle (12.7 GB for a 4.2 GB table on layer 51694).
+    /// Empty until the first pair arrives, then `PARTS` long.
+    parts: Vec<Vec<Vec<(u64, u64)>>>,
+    /// Whether every pair is in a part that's sorted and free of repeats.
     settled: bool,
     sizes: PerFeature<Size>,
 }
+
+/// How many parts the pairs are split into: one part is all a settle copies
+/// at once, about 265 MB of layer 51694's 4.2 GB.
+const PARTS: usize = 16;
+const PART_SHIFT: u32 = 64 - PARTS.trailing_zeros();
+
+/// A part's chunks grow with it, from `FIRST_CHUNK` pairs to `CHUNK_PAIRS`.
+/// The top is 64 MiB, above the size mimalloc keeps for reuse, so most of a
+/// big part's chunks go back to the system when freed. Capacity not yet
+/// written is never touched, so it isn't resident.
+const FIRST_CHUNK: usize = 1 << 12;
+const CHUNK_PAIRS: usize = 4 << 20;
 
 impl Layer {
     /// Record that `id` occupies `tile`. Repeats aren't filtered as they
@@ -116,10 +128,11 @@ impl Layer {
     /// capacity, sizes, and the bytes the sizes take. Capacity above ids means
     /// [`shrink`](Self::shrink) was missed.
     pub fn footprint(&self) -> (usize, usize, usize, usize, usize) {
+        let chunks = self.parts.iter().flatten();
         (
             self.tiles(),
-            self.entries.len() + self.merged.iter().map(Vec::len).sum::<usize>(),
-            self.entries.capacity() + self.merged.iter().map(Vec::capacity).sum::<usize>(),
+            self.entries.len() + chunks.clone().map(Vec::len).sum::<usize>(),
+            self.entries.capacity() + chunks.map(Vec::capacity).sum::<usize>(),
             self.sizes.len(),
             self.sizes.bytes(),
         )
@@ -130,51 +143,70 @@ impl Layer {
     /// the run's peak.
     pub fn shrink(&mut self) {
         self.settle();
-        self.entries.shrink_to_fit();
+        for pairs in self.parts.iter_mut().flatten() {
+            pairs.shrink_to_fit();
+        }
         self.sizes.shrink();
     }
 
     fn settle(&mut self) {
-        if !self.settled {
-            let total = self.entries.len() + self.merged.iter().map(Vec::len).sum::<usize>();
-            self.entries.reserve_exact(total - self.entries.len());
-            // Each chunk freed as soon as it's moved: big enough that the
-            // allocator hands it straight back, so the copy overlaps the
-            // table by one chunk, not the whole of it. `entries` is untouched
-            // memory until written.
-            for pairs in self.merged.drain(..) {
-                self.entries.extend_from_slice(&pairs);
-            }
-            self.merged = Vec::new();
-            self.entries.sort_unstable();
-            self.entries.dedup();
-            self.settled = true;
+        if self.settled {
+            return;
         }
+        let pending = std::mem::take(&mut self.entries);
+        self.spread(&pending);
+        drop(pending);
+        for part in &mut self.parts {
+            if part.len() > 1 {
+                let total = part.iter().map(Vec::len).sum();
+                let mut joined = Vec::with_capacity(total);
+                // Each chunk freed once copied, so the copy overlaps this
+                // part by a chunk at most.
+                for chunk in part.drain(..) {
+                    joined.extend_from_slice(&chunk);
+                }
+                part.push(joined);
+            }
+            if let Some(pairs) = part.first_mut() {
+                pairs.sort_unstable();
+                pairs.dedup();
+            }
+        }
+        self.settled = true;
+    }
+
+    /// Send pairs to their parts, starting a chunk wherever the last is full.
+    fn spread(&mut self, pairs: &[(u64, u64)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        if self.parts.is_empty() {
+            self.parts = vec![Vec::new(); PARTS];
+        }
+        for &pair in pairs {
+            let part = &mut self.parts[(pair.0 >> PART_SHIFT) as usize];
+            if part
+                .last()
+                .is_none_or(|chunk| chunk.len() == chunk.capacity())
+            {
+                let held: usize = part.iter().map(Vec::len).sum();
+                part.push(Vec::with_capacity(held.clamp(FIRST_CHUNK, CHUNK_PAIRS)));
+            }
+            part.last_mut().expect("a chunk was just pushed").push(pair);
+        }
+        self.settled = false;
     }
 
     /// Absorb another layer's pairs, for building a layer across threads.
-    /// Order doesn't matter: settling sorts them. Copied into `merged`'s
+    /// Order doesn't matter: settling sorts them. Copied into this layer's
     /// chunks rather than kept as they come: a batch's own `Vec` grew by
     /// pushing, so can be half empty, and blocks that small are kept by the
     /// allocator after they're freed.
     pub fn merge(&mut self, other: Layer) {
         self.sizes.extend(other.sizes);
-        for pairs in std::iter::once(other.entries).chain(other.merged) {
-            let mut rest = &pairs[..];
-            while !rest.is_empty() {
-                if self
-                    .merged
-                    .last()
-                    .is_none_or(|chunk| chunk.len() == CHUNK_PAIRS)
-                {
-                    self.merged.push(Vec::with_capacity(CHUNK_PAIRS));
-                }
-                let chunk = self.merged.last_mut().expect("a chunk was just pushed");
-                let take = rest.len().min(CHUNK_PAIRS - chunk.len());
-                chunk.extend_from_slice(&rest[..take]);
-                rest = &rest[take..];
-                self.settled = false;
-            }
+        self.spread(&other.entries);
+        for chunk in other.parts.into_iter().flatten() {
+            self.spread(&chunk);
         }
     }
 
@@ -185,42 +217,65 @@ impl Layer {
     /// How many buckets hold a feature.
     pub fn tiles(&self) -> usize {
         if self.settled {
-            self.entries.chunk_by(|a, b| a.0 == b.0).count()
+            self.parts
+                .iter()
+                .flatten()
+                .map(|pairs| pairs.chunk_by(|a, b| a.0 == b.0).count())
+                .sum()
         } else {
             self.entries
                 .iter()
-                .chain(self.merged.iter().flatten())
+                .chain(self.parts.iter().flatten().flatten())
                 .map(|(bucket, _)| *bucket)
                 .collect::<std::collections::HashSet<_>>()
                 .len()
         }
     }
 
+    /// Each part's pairs, settled: in order, each part after the last.
+    fn settled_parts(&self) -> impl Iterator<Item = &[(u64, u64)]> {
+        debug_assert!(self.settled);
+        self.parts
+            .iter()
+            .map(|part| part.first().map_or(&[][..], Vec::as_slice))
+    }
+
     /// Draw every bucket in place: afterwards each bucket's run of pairs holds
     /// its features in drawn order, and the runs are in visiting order. Returns
-    /// where each run starts, with the end of the last appended.
+    /// where each run starts in its part, with the end of the part's last
+    /// appended, part by part as [`settled_parts`](Self::settled_parts) gives
+    /// them.
     ///
     /// Ordered by a hash of the coordinate, not a shuffle, so a bucket's
     /// position doesn't depend on which other buckets exist: adding one
     /// doesn't reorder the rest.
-    fn draw_buckets(&mut self) -> Vec<usize> {
+    fn draw_buckets(&mut self) -> Vec<Vec<u32>> {
         self.settle();
-        // Sized once: pushing doubles, and the copy is held while it moves.
-        let mut starts = Vec::with_capacity(self.tiles() + 1);
+        let Layer { parts, sizes, .. } = self;
+        let mut all = Vec::with_capacity(parts.len());
         let mut ids = Vec::new();
-        let mut at = 0;
-        for run in self.entries.chunk_by_mut(|a, b| a.0 == b.0) {
-            starts.push(at);
-            at += run.len();
-            ids.clear();
-            ids.extend(run.iter().map(|(_, id)| *id));
-            let drawn = draw(&self.sizes, unscramble(run[0].0), &ids);
-            for (slot, id) in run.iter_mut().zip(drawn) {
-                slot.1 = id;
+        for part in parts.iter_mut() {
+            let Some(pairs) = part.first_mut() else {
+                all.push(vec![0]);
+                continue;
+            };
+            // Sized once: pushing doubles, and the copy is held while it moves.
+            let mut starts = Vec::with_capacity(pairs.chunk_by(|a, b| a.0 == b.0).count() + 1);
+            let mut at = 0;
+            for run in pairs.chunk_by_mut(|a, b| a.0 == b.0) {
+                starts.push(offset(at));
+                at += run.len();
+                ids.clear();
+                ids.extend(run.iter().map(|(_, id)| *id));
+                let drawn = draw(sizes, unscramble(run[0].0), &ids);
+                for (slot, id) in run.iter_mut().zip(drawn) {
+                    slot.1 = id;
+                }
             }
+            starts.push(offset(at));
+            all.push(starts);
         }
-        starts.push(at);
-        starts
+        all
     }
 
     /// The size as one number. Works because the tiers never overlap.
@@ -232,6 +287,12 @@ impl Layer {
             None => f64::NEG_INFINITY,
         }
     }
+}
+
+/// A position in a part. A part is a sixteenth of the pairs, so this holds
+/// for layers far past any yet seen.
+fn offset(at: usize) -> u32 {
+    u32::try_from(at).expect("a part holds under 4 billion pairs")
 }
 
 /// Order one tile's features — sorted, without repeats — by a lottery
@@ -377,7 +438,7 @@ impl Ranker for Evenstar {
 
     fn rank(&self, mut layer: Layer) -> PerFeature<u32> {
         let starts = layer.draw_buckets();
-        let tiles = starts.len() - 1;
+        let tiles = starts.iter().map(|part| part.len() - 1).sum();
         // How far into its run each tile has got. Features already ranked from
         // another tile are skipped, so every round takes one new feature per
         // tile. A run is a few ids, so its offset fits in 32 bits.
@@ -389,18 +450,22 @@ impl Ranker for Evenstar {
         let mut emitted = true;
         while emitted {
             emitted = false;
-            for index in 0..tiles {
-                let run = &layer.entries[starts[index]..starts[index + 1]];
-                let mut at = cursor[index] as usize;
-                while at < run.len() && ranks.contains(run[at].1) {
-                    at += 1;
+            let mut index = 0;
+            for (pairs, starts) in layer.settled_parts().zip(&starts) {
+                for bounds in starts.windows(2) {
+                    let run = &pairs[bounds[0] as usize..bounds[1] as usize];
+                    let mut at = cursor[index] as usize;
+                    while at < run.len() && ranks.contains(run[at].1) {
+                        at += 1;
+                    }
+                    if at < run.len() {
+                        ranks.insert(run[at].1, next);
+                        next += 1;
+                        emitted = true;
+                    }
+                    cursor[index] = at as u32;
+                    index += 1;
                 }
-                if at < run.len() {
-                    ranks.insert(run[at].1, next);
-                    next += 1;
-                    emitted = true;
-                }
-                cursor[index] = at as u32;
             }
         }
         ranks
